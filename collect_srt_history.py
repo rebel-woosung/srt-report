@@ -24,6 +24,10 @@ the run's config (test_config.json target_fw / workloads CR13.json test_unit_1
 dcluster_clk). ``inlet_min`` / ``inlet_max`` are the server intake temperature
 range over the whole run (see inlet_range). ``fails`` lists the run's FAIL
 devices as ``slot:serial:bin`` (``;``-joined) for the History fail drill-down.
+``start_time`` is TEST_RESULT's srt_test_start_time; ``end_time`` is when the
+engine really finished — the last ``STAGE END`` (or ``STAGE FAIL`` of an aborted
+run) in server.log, after RecordResultsStage — falling back to srt_test_end_time
+(which marks the end of FinalizeTestStage, ~6 min earlier) when there is no log.
 
 No CLI flags: edit the constants below, then run ``python collect_srt_history.py``.
 """
@@ -32,6 +36,7 @@ from __future__ import annotations
 
 import csv
 import json
+import re
 from collections import Counter
 from pathlib import Path
 
@@ -47,6 +52,30 @@ CSV_COLUMNS = [
     "total", "pass", "true_fail", "false_fail", *GRADES,
     "inlet_min", "inlet_max", "fails",
 ]
+SERVER_LOG = Path("test_log") / "test_log" / "log" / "server.log"
+END_MARKERS = ("<<< STAGE END:", "!!! STAGE FAIL:")
+END_TAIL_BYTES = 1 << 20
+LOG_TS_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})([+-]\d{2}):?(\d{2})")
+
+
+def run_end_time(report_dir: Path, fallback: str) -> str:
+    """Last STAGE END / STAGE FAIL time in the run's server.log, else ``fallback``."""
+    log = report_dir / SERVER_LOG
+    if not log.is_file():
+        log = next(report_dir.rglob("server.log"), None)
+    if log is None:
+        return fallback
+    try:
+        with open(log, "rb") as fh:
+            size = fh.seek(0, 2)
+            fh.seek(max(0, size - END_TAIL_BYTES))
+            tail = fh.read().decode("utf-8", "replace")
+    except OSError:
+        return fallback
+    for line in reversed(tail.splitlines()):
+        if any(m in line for m in END_MARKERS) and (m := LOG_TS_RE.match(line)):
+            return f"{m.group(1)}{m.group(2)}:{m.group(3)}"
+    return fallback
 
 
 def dcl_clock_tu1(config_path: Path) -> str:
@@ -151,7 +180,7 @@ def summarize_run(report_dir: Path, cp_fw: str, source: str, site: str,
         "exclude_reason": (common.exclusion_reason(report_dir, site) or "") if source == "excluded" else "",
         "week": ";".join(weeks),
         "start_time": str(ex0.get("srt_test_start_time", "")),
-        "end_time": str(ex0.get("srt_test_end_time", "")),
+        "end_time": run_end_time(report_dir, str(ex0.get("srt_test_end_time", ""))),
         "cp_fw_version": cp_fw,
         "srt_version": srt_version,
         "dcl_clock": dcl_clock_tu1(cfg) if cfg else "",

@@ -7,14 +7,15 @@ its (stage, test unit) slot, so a run of an older .bin still lands on the row th
 slot owns and rows keep one name across revisions). Dots sit at the fail time as a % of that
 workload's run span. Markers are neutral dots except the four kinds in DOT_LABELS
 (f31 HBM / f22 HIGH_TEMP by bin, Golden mismatch by fail_detail, ERR_INVALID_CMD by
-reason), which carry their own hue — and, for the latter two, their own shape — and
-are named in the legend; the run source is never encoded in the marker (the tooltip
-carries it, along with the fail_detail text).
-Each workload is identified by the COLOUR OF ITS NAME (color_slot -> the --t* text
-steps), in the chart gutter and in the table alike. The chart draws only the
-workloads that actually failed (a row with no dot is noise), but the TABLE under it
-lists every WORKLOADS slot — a 0-fail workload shows as a dimmed 0 row, so a missing
-name means "not in the config", never "no fail".
+reason), which carry their own shape and are named in the legend.
+
+The page carries the same chart as the gpt-oss review report (rb-common-report
+palette): fail-kind toggles, a Build From / To range, and a hover/tap tooltip that
+names the fail cause (fail_detail, else reason), bin, slot, time and card. The chart
+draws only the workloads that actually failed (a row with no dot is noise), but the
+TABLE under it lists every WORKLOADS slot — a 0-fail workload shows as a dimmed 0
+row, so a missing name means "not in the config", never "no fail". Row, stage and
+table counts follow the filters.
 
 Span / position — the stage times are FIXED constants (STAGE_DURATION_S), not the
 per-report CR13.json values, so every run is measured on one comparable scale:
@@ -29,9 +30,8 @@ Built from <data>/<site>/fail.csv (build_fail_data output); only rows that ran a
 workload (test_unit_no set) with numeric elapsed_s and workload_duration_s>0 are
 plotted, and only MODEL cards (fail.csv's model column) — the WORKLOADS/stage-time
 scale below is the CR13 config, so a CR03 run measured on it would be meaningless.
-Unlike the result page this chart keeps EVERY source (kept round-1 runs,
-retest runs and the _excluded bucket), so the timing picture uses all the evidence
-there is. Run by main.py, or standalone:
+Like the result page, the page keeps round-1 and retest runs and drops the
+_excluded bucket (DROP_SOURCES). Run by main.py, or standalone:
 
     python build_fail_timing.py --site rtower
 """
@@ -41,6 +41,7 @@ from __future__ import annotations
 import argparse
 import csv
 import html
+import json
 from collections import Counter, defaultdict
 from pathlib import Path
 
@@ -99,7 +100,6 @@ SLOT = {(stage, unit): name for stage, wls in WORKLOADS.items() for unit, name i
 SLOT_ORDER = {(stage, unit): i for stage, wls in WORKLOADS.items()
               for i, (unit, _) in enumerate(wls)}
 STAGE_ORDER = list(WORKLOADS)
-STAGE_LABEL = {"enhanced_stress": "enhanced_stress", "baseline_stress": "baseline_stress"}
 
 # .bin names dropped before the slot lookup (name without the extension).
 #   test_hbm_max: a one-off trial workload run in an iteration slot, not SRT's.
@@ -131,6 +131,10 @@ DOT_BINS = {"f31": "f31 HBM", "f22": "f22 HIGH_TEMP"}
 DOT_DETAILS = {"Golden mismatch": "golden"}
 DOT_REASONS = {"ERR_INVALID_CMD": "invcmd"}
 DOT_LABELS = {**DOT_BINS, "golden": "Golden mismatch", "invcmd": "ERR_INVALID_CMD"}
+KIND_ORDER = ("f31", "f22", "golden", "invcmd", "other")
+KIND_LABEL = {**DOT_LABELS, "other": "그 외 fail"}
+
+DROP_SOURCES = {"excluded"}
 
 
 def dot_kind(r: dict) -> str:
@@ -143,16 +147,10 @@ def dot_kind(r: dict) -> str:
     return DOT_REASONS.get((r.get("reason") or "").strip(), "")
 
 
-def color_slot(stage: str, wl: str) -> int:
-    """Categorical colour slot (1..8) of a workload = its position in the stage's
-    WORKLOADS list; 9 = the neutral 'rest' slot for a 9th workload (the palette is
-    8 hues and a 9th is never a generated hue). prestress/poststress list the same
-    workloads in the same order, as do enhanced/baseline, so one workload keeps one
-    colour across the stages it runs in."""
-    for i, (_, name) in enumerate(WORKLOADS.get(stage, [])):
-        if name == wl:
-            return min(i + 1, 9)
-    return 9
+def kind_of(r: dict) -> str:
+    """dot_kind, with the neutral dot named 'other' (the filter / legend key)."""
+    return dot_kind(r) or "other"
+
 
 # FIXED per-stage workload time, in seconds — the basis every fail position is
 # measured against. A given report's CR13.json may say something else (older runs
@@ -168,19 +166,14 @@ STAGE_DURATION_S = {
 }
 ITERATION_REPEAT = 15  # iteration stage always spans 180s x 15 = 2700s
 
-# geometry — one chart for every stage; the left gutter brackets the stage groups.
-VB_W = 1220
-STAGE_TX = 6               # left edge of the stage gutter (group separators start here)
-STAGE_NX = 16              # x of the stage name, written vertically (rotate -90)
-STAGE_CX = 34              # x of the stage fail/wl count, same orientation
-STAGE_X = 48               # x of the stage bracket, right of the vertical labels
-X0, X1 = 288, 1180         # plot x-range for 0%..100%
-TOP = 40                   # grid top
-ROW_H = 78                 # per-workload row height
-GROUP_GAP = 14             # blank space between two stage groups
-BAND = 21                  # dot vertical jitter half-height
-DOT_R = 5
-NAME_MAX = 27              # workload label truncation (the label fits the gutter)
+VB_W = 960
+LBL_W = 118
+X0, X1 = 330, 944
+TOP = 30
+ROW_H = 26
+GROUP_GAP = 12
+BAND = 7
+DOT_R = 4.2
 
 
 def _num(x):
@@ -297,133 +290,144 @@ def esc(s) -> str:
     return html.escape(str(s), quote=True)
 
 
-def span_text(rows: list[dict]) -> str:
-    """'2700s (180s x 15)' for a single iteration span, '1580s' for a plain one,
-    '~1580s' (most common) when the runs disagree."""
-    spans = Counter(r["_span"] for r in rows)
-    span = spans.most_common(1)[0][0]
-    prefix = "" if len(spans) == 1 else "~"
-    tots = {r["_itot"] for r in rows if r["_span"] == span}
-    if len(tots) == 1 and (tot := next(iter(tots))):
-        durs = {r["_dur"] for r in rows if r["_span"] == span}
-        if len(durs) == 1:
-            return f"{prefix}{span}s ({next(iter(durs))}s x {tot})"
-    return f"{prefix}{span}s"
+def fmt_s(v) -> str:
+    return "{:,}".format(int(v))
 
 
-def units_text(rows: list[dict]) -> str:
-    """The test unit number(s) this workload ran as inside its stage."""
-    units = sorted({(r.get("test_unit_no") or "").strip() for r in rows} - {""},
-                   key=lambda u: int(u) if u.isdigit() else 0)
-    return "/".join(units)
+def build_of(r: dict) -> str:
+    return common.build_label((r.get("serial_number") or "").strip())
 
 
-def shape(cx: float, cy: float, r: float, kind: str, inner: str = "") -> str:
-    """The marker of one fail kind at (cx, cy): golden = diamond, invcmd = triangle,
-    everything else = circle. Sized so the three read as one visual weight."""
-    cls = f"dot {kind}" if kind else "dot"
+def border_of(r: dict) -> int:
+    return common.build_order((r.get("serial_number") or "").strip())
+
+
+def marker(kind: str, cx: float, cy: float, r: float = DOT_R, attrs: str = "") -> str:
+    """One fail marker, shaped by kind (see KIND_ORDER)."""
+    a = f" {attrs}" if attrs else ""
+    if kind in ("f31", "f22"):
+        cls = "mk-fill" if kind == "f31" else "mk-hollow"
+        return (f'<rect class="{cls}"{a} x="{cx - r:.1f}" y="{cy - r:.1f}" '
+                f'width="{2 * r:.1f}" height="{2 * r:.1f}"/>')
     if kind == "golden":
-        a = r * 1.25
-        pts = (f"{cx:.1f},{cy - a:.1f} {cx + a:.1f},{cy:.1f} "
-               f"{cx:.1f},{cy + a:.1f} {cx - a:.1f},{cy:.1f}")
-        return f'<polygon points="{pts}" class="{cls}">{inner}</polygon>'
+        s = r * 1.35
+        return (f'<polygon class="mk-hollow"{a} points="{cx:.1f},{cy - s:.1f} {cx + s:.1f},{cy:.1f} '
+                f'{cx:.1f},{cy + s:.1f} {cx - s:.1f},{cy:.1f}"/>')
     if kind == "invcmd":
-        a = r * 1.45
-        pts = (f"{cx:.1f},{cy - a:.1f} {cx + a * 0.866:.1f},{cy + a * 0.5:.1f} "
-               f"{cx - a * 0.866:.1f},{cy + a * 0.5:.1f}")
-        return f'<polygon points="{pts}" class="{cls}">{inner}</polygon>'
-    return f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="{r}" class="{cls}">{inner}</circle>'
+        s = r * 1.45
+        return (f'<polygon class="mk-fill"{a} points="{cx:.1f},{cy - s:.1f} '
+                f'{cx + s * 0.866:.1f},{cy + s * 0.5:.1f} {cx - s * 0.866:.1f},{cy + s * 0.5:.1f}"/>')
+    return f'<circle class="mk-other"{a} cx="{cx:.1f}" cy="{cy:.1f}" r="{r:.1f}"/>'
 
 
-def marker(cx: float, cy: float, kind: str, tip: str) -> str:
-    """A fail marker. Only the kinds in DOT_LABELS get their own colour (and, for
-    golden / invcmd, their own shape); every other fail is the neutral dot. The run
-    source is not encoded (the tooltip carries it)."""
-    return shape(cx, cy, DOT_R, kind, f"<title>{esc(tip)}</title>")
+def swatch(kind: str) -> str:
+    return f'<svg viewBox="0 0 14 14" width="14" height="14" aria-hidden="true">{marker(kind, 7, 7)}</svg>'
 
 
-def render_svg(groups: list[tuple[str, list[tuple[str, list[dict]]]]], axis_title: str) -> str:
-    """One chart for every stage: stage groups stacked top to bottom (bracketed in
-    the left gutter), one workload row inside each group."""
-    n_rows = sum(len(items) for _, items in groups)
-    bot = TOP + ROW_H * n_rows + GROUP_GAP * (len(groups) - 1)
-    vb_h = bot + 68
-    parts: list[str] = [
-        f'<svg viewBox="0 0 {VB_W} {vb_h}" width="100%" preserveAspectRatio="xMidYMid meet" font-family="inherit">'
-    ]
-    # x grid + labels (repeated on top, so the scale stays readable in a tall chart)
+def tip_of(r: dict) -> dict:
+    """Tooltip fields of one fail: cause first (fail_detail, else reason)."""
+    stage = (r.get("stage") or "").strip()
+    unit = (r.get("test_unit_no") or "").strip()
+    if r["_iter"]:
+        t = (f'iter {r["_iter"]}/{r["_itot"]} · {fmt_s(_num(r.get("elapsed_s")) or 0)} s / '
+             f'{r["_dur"]} s (그래프 {r["_pct"]:.0f}%)')
+    else:
+        t = f'{fmt_s(r["_pos"])} s / {fmt_s(r["_span"])} s ({r["_pct"]:.0f}%)'
+    reason = (r.get("reason") or "").strip()
+    detail = (r.get("fail_detail") or "").strip()
+    return {
+        "c": detail or reason, "rs": reason, "bin": (r.get("bin") or "").strip(),
+        "rb": (r.get("run_bin") or "").strip(), "w": f"{stage} · TU{unit} · {r['_wl']}",
+        "f": r["_file"] if r["_file"] and r["_file"] != r["_wl"] else "", "t": t,
+        "s": (r.get("serial_number") or "").strip(), "b": build_of(r),
+        "d": f'{(r.get("fail_at") or "")[:10]} · {r["_src"]}',
+    }
+
+
+def render_svg(groups: list[tuple[str, list[tuple[str, list[dict]]]]]) -> tuple[str, list[dict]]:
+    """(svg, tooltip points) for one chart of every stage."""
+    layout, glayout, y = [], [], float(TOP)
+    for stage, items in groups:
+        g_top = y
+        for wl, rows in items:
+            layout.append((stage, wl, rows, y))
+            y += ROW_H
+        glayout.append((stage, g_top, y, sum(len(rs) for _, rs in items)))
+        y += GROUP_GAP
+    bottom = y - GROUP_GAP
+    vb_h = bottom + 54
+    gidx = {stage: i for i, (stage, *_rest) in enumerate(glayout)}
+    parts = [f'<svg class="chart" id="ov-svg" viewBox="0 0 {VB_W} {vb_h:.0f}" role="img" '
+             f'aria-label="workload별 fail 발생 시점">']
     for p in (0, 25, 50, 75, 100):
         x = x_of(p)
-        parts.append(f'<line x1="{x:.1f}" y1="{TOP}" x2="{x:.1f}" y2="{bot}" class="grid"/>')
-        parts.append(f'<text x="{x:.1f}" y="{TOP - 12}" class="axlab" text-anchor="middle">{p}%</text>')
-        parts.append(f'<text x="{x:.1f}" y="{bot + 24}" class="axlab" text-anchor="middle">{p}%</text>')
-    parts.append(f'<text x="{x_of(50):.1f}" y="{bot + 56}" class="axttl" text-anchor="middle">'
-                 f'{esc(axis_title)}</text>')
-
-    y = float(TOP)
-    for gi, (stage, items) in enumerate(groups):
-        g_top, g_rows = y, sum(len(rs) for _, rs in items)
-        if gi:  # separator between stage groups
-            parts.append(f'<line x1="{STAGE_TX}" y1="{y - GROUP_GAP / 2:.1f}" x2="{X1}" '
-                         f'y2="{y - GROUP_GAP / 2:.1f}" class="sep"/>')
-        for wl, rows in items:
-            parts.extend(_row(wl, rows, y + ROW_H / 2, color_slot(stage, wl)))
-            y += ROW_H
-        # stage gutter: bracket + name + count
-        gc = (g_top + y) / 2
-        parts.append(f'<line x1="{STAGE_X}" y1="{g_top + 6:.1f}" x2="{STAGE_X}" y2="{y - 6:.1f}" class="stbar"/>')
-        label = STAGE_LABEL.get(stage, stage) or "(stage 미상)"
-        parts.append(f'<text transform="rotate(-90 {STAGE_NX} {gc:.1f})" x="{STAGE_NX}" y="{gc:.1f}" '
-                     f'class="stlab" text-anchor="middle">{esc(label)}</text>')
-        parts.append(f'<text transform="rotate(-90 {STAGE_CX} {gc:.1f})" x="{STAGE_CX}" y="{gc:.1f}" '
-                     f'class="stsub" text-anchor="middle">{g_rows}건 · {len(items)} wl</text>')
-        y += GROUP_GAP
-
+        parts.append(f'<line class="grid" x1="{x:.1f}" y1="{TOP}" x2="{x:.1f}" y2="{bottom:.1f}"/>')
+        parts.append(f'<text class="tick" x="{x:.1f}" y="{TOP - 10}" text-anchor="middle">{p}%</text>')
+        parts.append(f'<text class="tick" x="{x:.1f}" y="{bottom + 18:.1f}" text-anchor="middle">{p}%</text>')
+    parts.append(f'<text class="axis-title" x="{(X0 + X1) / 2:.1f}" y="{bottom + 42:.1f}" text-anchor="middle">'
+                 f'워크로드 수행시간 대비 Fail 발생 시점 (%)</text>')
+    for gi, (stage, gt, gb, n) in enumerate(glayout):
+        if gi:
+            ys = gt - GROUP_GAP / 2
+            parts.append(f'<line class="sep" x1="0" y1="{ys:.1f}" x2="{VB_W}" y2="{ys:.1f}"/>')
+        parts.append(f'<line class="stbar" x1="{LBL_W}" y1="{gt + 4:.1f}" x2="{LBL_W}" y2="{gb - 4:.1f}"/>')
+        mid = (gt + gb) / 2
+        parts.append(f'<text class="cat" x="0" y="{mid - 1:.1f}">{esc(stage)}</text>')
+        parts.append(f'<text class="sub" x="0" y="{mid + 14:.1f}" data-grpcount="{gi}">{n} fails</text>')
+    points: list[dict] = []
+    for ri, (stage, wl, rows, yt) in enumerate(layout):
+        cy = yt + ROW_H / 2
+        parts.append(f'<line class="track" x1="{X0}" y1="{cy:.1f}" x2="{X1}" y2="{cy:.1f}"/>')
+        if stage == "iteration":
+            for k in range(1, ITERATION_REPEAT):
+                x = x_of(100.0 * k / ITERATION_REPEAT)
+                parts.append(f'<line class="itick" x1="{x:.1f}" y1="{cy - 9:.1f}" x2="{x:.1f}" y2="{cy + 9:.1f}"/>')
+        parts.append(f'<text class="wl" x="{X0 - 40}" y="{cy + 4:.1f}" text-anchor="end" '
+                     f'data-rowlabel="{ri}">{esc(wl)}</text>')
+        parts.append(f'<text class="sub" x="{X0 - 12}" y="{cy + 4:.1f}" text-anchor="end" '
+                     f'data-rowcount="{ri}">{len(rows)}</text>')
+        for k, r in enumerate(rows):
+            cx = x_of(r["_pct"])
+            py = cy + (((k * 7) % 11) - 5) / 5.0 * BAND
+            unit = (r.get("test_unit_no") or "").strip()
+            attrs = (f'data-k="{kind_of(r)}" data-b="{border_of(r)}" data-r="{ri}" data-g="{gidx[stage]}" '
+                     f'data-slot="{esc(stage)}|{esc(unit)}" data-p="{r["_pct"]:.2f}" '
+                     f'data-i="{len(points)}" data-cx="{cx:.1f}" data-cy="{py:.1f}"')
+            points.append(tip_of(r))
+            parts.append(marker(kind_of(r), cx, py, attrs=attrs))
     parts.append("</svg>")
-    return "".join(parts)
+    return "".join(parts), points
 
 
-def _row(wl: str, rows: list[dict], ty: float, slot: int) -> list[str]:
-    """One workload row: the (colour-carrying) name label, iteration ticks, track,
-    dots. The workload colour is inked into the NAME itself, in
-    that slot's text step (--t1..--t9) rather than the mark step, so the name still
-    reads at >= 4.5:1 — see the palette comment in the page CSS."""
-    label = wl if len(wl) <= NAME_MAX else wl[:NAME_MAX - 1] + "…"
-    parts = [
-        (f'<text x="{X0 - 14}" y="{ty - 2:.1f}" class="wllab t{slot}" text-anchor="end">{esc(label)}'
-         f'<title>{esc(wl)}</title></text>'),
-        (f'<text x="{X0 - 14}" y="{ty + 13:.1f}" class="wlsub" text-anchor="end">'
-         f'n={len(rows)} · {esc(span_text(rows))}</text>'),
-    ]
+def build_options(rows: list[dict], select_last: bool) -> str:
+    """<option>s for a Build From / To select, oldest build first (common.build_order)."""
+    builds = sorted({(border_of(r), build_of(r)) for r in rows})
+    pick = len(builds) - 1 if select_last else 0
+    return "".join(f'<option value="{o}"{" selected" if i == pick else ""}>{esc(name)}</option>'
+                   for i, (o, name) in enumerate(builds))
 
-    # iteration boundaries (only when every fail here shares one iteration count)
-    tots = {r["_itot"] for r in rows}
-    if len(tots) == 1 and (tot := next(iter(tots))) and 1 < tot <= 20:
-        for k in range(1, tot):
-            x = x_of(100.0 * k / tot)
-            parts.append(f'<line x1="{x:.1f}" y1="{ty - BAND - 4:.1f}" x2="{x:.1f}" '
-                         f'y2="{ty + BAND + 4:.1f}" class="itick"/>')
-    parts.append(f'<line x1="{X0}" y1="{ty:.1f}" x2="{X1}" y2="{ty:.1f}" class="track"/>')
 
-    for k, r in enumerate(rows):
-        cx = x_of(r["_pct"])
-        cy = ty + (((k * 7) % 11) - 5) / 5.0 * BAND  # deterministic beeswarm-ish jitter
-        reason = (r.get("reason") or "").strip()
-        binc = (r.get("bin") or "").strip()
-        where = f'iter {r["_iter"]}/{r["_itot"]} · ' if r["_iter"] else ""
-        ran = f' [{r["_file"]}.bin]' if r["_file"] and r["_file"] != wl else ""
-        # fail_detail names the actual fail (Golden mismatch / HBM UE Fail / …), which
-        # the bin code alone does not say — it is binned per test unit
-        det = f' ({d})' if (d := (r.get("fail_detail") or "").strip()) else ""
-        tip = (f'{wl}{ran}: {round(r["_pct"])}% ({r["_pos"]}/{r["_span"]}s) · '
-               f'{where}{reason} {binc}{det} · {(r.get("serial_number") or "").strip()} · {r["_src"]}')
-        parts.append(marker(cx, cy, dot_kind(r), tip))
-
-    return parts
+def render_filters(rows: list[dict]) -> str:
+    cnt = Counter(kind_of(r) for r in rows)
+    chips = "".join(
+        f'<label class="tg"><input type="checkbox" data-k="{k}" checked>{swatch(k)}'
+        f'<span>{esc(KIND_LABEL[k])}</span><span class="c">{cnt[k]}</span></label>'
+        for k in KIND_ORDER if cnt.get(k))
+    return (
+        '<div class="ovf" role="group" aria-label="그래프 필터">'
+        f'<div class="types" id="ov-types"><span class="flabel">Fail 종류</span>{chips}</div>'
+        '<div class="ovrow">'
+        f'<label for="ov-from">Build From<select id="ov-from">{build_options(rows, False)}</select></label>'
+        f'<label for="ov-to">Build To<select id="ov-to">{build_options(rows, True)}</select></label>'
+        '<button type="button" id="ov-all">종류 모두 선택</button>'
+        '<button type="button" id="ov-none">종류 모두 해제</button>'
+        f'<span class="count" id="ov-count" aria-live="polite">{len(rows)} / {len(rows)}건 표시</span>'
+        '</div></div>'
+    )
 
 
 def slot_span_text(stage: str) -> str:
-    """The stage's fixed span, for a slot that has no fail to measure one from."""
+    """The stage's fixed span, as the table shows it."""
     d = STAGE_DURATION_S.get(stage)
     if not d:
         return "–"
@@ -432,48 +436,35 @@ def slot_span_text(stage: str) -> str:
     return f"{d}s"
 
 
-def table_groups(groups: list[tuple[str, list[tuple[str, list[dict]]]]]
-                 ) -> list[tuple[str, list[tuple[int, str, list[dict]]]]]:
-    """[(stage, [(test unit, workload, rows), ...]), ...] over EVERY WORKLOADS slot in
-    config order — a slot with no fail keeps its row with an empty list."""
-    by_stage = {stage: dict(items) for stage, items in groups}
-    return [(stage, [(unit, wl, by_stage.get(stage, {}).get(wl, []))
-                     for unit, wl in wls])
-            for stage, wls in WORKLOADS.items()]
-
-
-def render_table(groups: list[tuple[str, list[tuple[str, list[dict]]]]]) -> str:
-    """One table for every stage; the stage cell spans its workload rows. Unlike the
-    chart the table lists all of WORKLOADS, so a 0-fail workload is visibly 0 rather
-    than missing."""
-    rows_html = []
-    for stage, items in table_groups(groups):
-        for i, (unit, wl, rows) in enumerate(items):
-            stage_td = (f'<td class="stg" rowspan="{len(items)}">'
-                        f'{esc(STAGE_LABEL.get(stage, stage) or "(stage 미상)")}</td>') if i == 0 else ""
-            cls = " ".join(c for c in ("group-start" if i == 0 else "",
-                                       "" if rows else "zero") if c)
-            units = units_text(rows) if rows else str(unit)
-            span = span_text(rows) if rows else slot_span_text(stage)
-            latest = f'{round(max(r["_pct"] for r in rows))}%' if rows else "–"
-            rows_html.append(
-                f'<tr class="{cls}">{stage_td}'
-                f'<td class="b t{color_slot(stage, wl)}">{esc(wl)}</td>'
-                f'<td class="unit">{esc(units)}</td>'
-                f'<td class="num">{len(rows)}</td>'
-                f'<td class="num">{esc(span)}</td>'
-                f'<td class="num hi">{latest}</td></tr>'
-            )
-    return ("<table><thead><tr><th>stage</th><th>workload</th><th>test unit</th><th>fails</th>"
-            "<th>span</th><th>latest</th>"
-            "</tr></thead><tbody>" + "".join(rows_html) + "</tbody></table>")
+def render_table(rows: list[dict]) -> str:
+    """Every WORKLOADS slot in config order; a 0-fail slot stays as a dimmed row."""
+    by_slot: dict[tuple[str, int], list[dict]] = defaultdict(list)
+    for r in rows:
+        by_slot[((r.get("stage") or "").strip(), int(r["test_unit_no"]))].append(r)
+    out = []
+    for stage, wls in WORKLOADS.items():
+        for i, (unit, wl) in enumerate(wls):
+            rs = by_slot.get((stage, unit), [])
+            key = f"{stage}|{unit}"
+            stage_td = (f'<td class="stg" rowspan="{len(wls)}">{esc(stage)}</td>') if i == 0 else ""
+            cls = " ".join(c for c in ("group-start" if i == 0 else "", "" if rs else "zero") if c)
+            latest = f'{round(max(r["_pct"] for r in rs))}%' if rs else "–"
+            out.append(
+                f'<tr class="{cls}" data-slotrow="{esc(key)}">{stage_td}'
+                f'<td class="b">{esc(wl)}</td><td class="unit">TU{unit}</td>'
+                f'<td class="num" data-slotcount="{esc(key)}">{len(rs)}</td>'
+                f'<td class="num">{esc(slot_span_text(stage))}</td>'
+                f'<td class="num hi" data-slotlatest="{esc(key)}">{latest}</td></tr>')
+    return ('<table class="slots"><thead><tr><th>stage</th><th>workload</th><th>test unit</th>'
+            '<th class="num">fails</th><th class="num">span</th><th class="num">latest</th>'
+            '</tr></thead><tbody>' + "".join(out) + "</tbody></table>")
 
 
 def group_rows(rows: list[dict]) -> list[tuple[str, list[tuple[str, list[dict]]]]]:
     """[(stage, [(workload, rows), ...]), ...] — stages and workloads in WORKLOADS
     order (run order / test unit id), so the chart always reads like the config.
     Slots with no fail are left out — the chart has nothing to draw for them
-    (table_groups puts them back for the table)."""
+    (render_table lists them)."""
     by_stage: dict[str, dict[str, list[dict]]] = defaultdict(lambda: defaultdict(list))
     for r in rows:
         by_stage[(r.get("stage") or "").strip()][r["_wl"]].append(r)
@@ -487,118 +478,247 @@ def group_rows(rows: list[dict]) -> list[tuple[str, list[tuple[str, list[dict]]]
     return groups
 
 
-# Legend: the same marker classes the chart uses, so a symbol is never explained
-# in prose. mk = an inline swatch <svg>.
-def _swatch(inner: str) -> str:
-    return f'<svg width="32" height="32" viewBox="0 0 16 16" class="mk">{inner}</svg>'
+PAGE_CSS = """
+  :root {
+    --bg: #FFFFFF; --ink: #1B1F23; --ink-2: #24292F; --muted: #808A96; --line: #D9E4ED;
+    --soft: #F6F8FA; --accent: #52F756; --mk: #1B1F23; --mk-other: #808A96;
+    --font-text: "Pretendard", "Apple SD Gothic Neo", "Malgun Gothic", "Noto Sans KR", system-ui, sans-serif;
+    --font-label: "Space Mono", ui-monospace, "SFMono-Regular", Menlo, monospace;
+    color-scheme: light;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #1B1F23; --ink: #F6F8FA; --ink-2: #D9E4ED; --muted: #A3AEBA; --line: #3A424B;
+      --soft: #24292F; --mk: #F6F8FA; --mk-other: #A3AEBA; color-scheme: dark;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 28px 24px 56px; background: var(--bg); color: var(--ink);
+    font-family: var(--font-text); font-size: 15px; line-height: 1.6; }
+  .wrap { max-width: 1240px; margin: 0 auto; display: grid; gap: 16px; }
+  .wrap > * { min-width: 0; }
+  .back { justify-self: start; text-decoration: none; font-size: 13px; font-weight: 600; color: var(--ink-2);
+    border: 1px solid var(--line); padding: 5px 12px; }
+  .back:hover { border-color: var(--ink-2); }
+  h1 { margin: 0; font-size: 1.5rem; line-height: 1.3; font-weight: 700; display: flex; align-items: center; gap: 10px; }
+  h1::before { content: ""; flex: none; width: 8px; height: 20px; background: var(--accent); }
+  .kpis { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 26px; color: var(--muted); font-size: 0.95rem; }
+  .kpis b { font: 700 1.9rem/1.1 var(--font-label); color: var(--ink); margin: 0 4px; font-variant-numeric: tabular-nums; }
+  .kpis .q { font-size: 0.8rem; }
+  .ovf { display: grid; gap: 10px; padding: 12px 14px; border: 1px solid var(--line); background: var(--soft); }
+  .types { display: flex; flex-wrap: wrap; gap: 6px 8px; align-items: center; }
+  .flabel { font-size: 0.78rem; color: var(--muted); margin-right: 4px; }
+  label.tg { display: inline-flex; align-items: center; gap: 6px; padding: 3px 9px; border: 1px solid var(--line);
+    background: var(--bg); font-size: 0.84rem; color: var(--ink-2); cursor: pointer; user-select: none; }
+  label.tg input { margin: 0; accent-color: var(--ink-2); }
+  label.tg .c { font: 400 11px var(--font-label); color: var(--muted); }
+  label.tg:has(input:not(:checked)) { opacity: 0.45; }
+  label.tg:focus-within { outline: 2px solid var(--accent); outline-offset: 1px; }
+  .ovrow { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: end; }
+  .ovrow label { display: grid; gap: 3px; font-size: 0.78rem; color: var(--muted); }
+  .ovrow select, .ovrow button { font: inherit; font-size: 0.86rem; color: var(--ink); background: var(--bg);
+    border: 1px solid var(--line); padding: 5px 8px; }
+  .ovrow button { color: var(--ink-2); cursor: pointer; }
+  .ovrow button:hover { border-color: var(--ink-2); }
+  .ovrow select:focus-visible, .ovrow button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  .count { font: 400 12px var(--font-label); color: var(--muted); }
+  .legend { display: flex; flex-wrap: wrap; gap: 8px 20px; font-size: 0.85rem; color: var(--ink-2); }
+  .legend span { display: inline-flex; align-items: center; gap: 7px; }
+  .scroll { overflow-x: auto; }
+  .chart { display: block; width: 100%; min-width: 720px; height: auto; font-family: var(--font-text); cursor: crosshair; }
+  .chart .grid, .chart .track, .chart .sep { stroke: var(--line); stroke-width: 1; }
+  .chart .stbar { stroke: var(--ink-2); stroke-width: 3; stroke-linecap: round; }
+  .chart .tick, .chart .sub { font: 400 11px var(--font-label); fill: var(--muted); }
+  .chart .axis-title { font-size: 12.5px; fill: var(--muted); }
+  .chart .cat { font: 700 12px var(--font-label); fill: var(--ink); }
+  .chart .wl { font: 400 11.5px var(--font-label); fill: var(--ink-2); }
+  .itick { stroke: var(--muted); stroke-width: 1; stroke-dasharray: 2 3; fill: none; }
+  .mk-fill { fill: var(--mk); stroke: var(--bg); stroke-width: 0.8; }
+  .mk-hollow { fill: var(--bg); stroke: var(--mk); stroke-width: 1.6; }
+  .mk-other { fill: var(--mk-other); stroke: var(--bg); stroke-width: 0.8; }
+  .chart .off { display: none; }
+  .chart .dim { opacity: 0.35; }
+  .chart .hot { stroke: var(--accent); stroke-width: 2.6; }
+  .tip { position: fixed; z-index: 20; pointer-events: none; max-width: min(340px, calc(100vw - 24px));
+    background: var(--bg); color: var(--ink); border: 1px solid var(--line); border-left: 4px solid var(--accent);
+    box-shadow: 0 6px 18px rgba(27, 31, 35, 0.16); padding: 9px 12px; font-size: 0.82rem; line-height: 1.5;
+    display: grid; gap: 2px; }
+  .tip[hidden] { display: none; }
+  .tip .cause { font-size: 0.95rem; font-weight: 700; }
+  .tip .k { color: var(--muted); margin-right: 6px; }
+  .tip .m { font-family: var(--font-label); font-size: 0.78rem; }
+  .tip .more { color: var(--muted); font-size: 0.74rem; margin-top: 2px; }
+  table.slots { border-collapse: collapse; width: 100%; min-width: 640px; font-size: 0.86rem;
+    font-variant-numeric: tabular-nums; }
+  table.slots thead th { background: var(--ink-2); color: var(--bg); font-weight: 700; text-align: left;
+    padding: 8px 10px; white-space: nowrap; }
+  table.slots td { padding: 7px 10px; border-bottom: 1px solid var(--line); }
+  table.slots th.num, table.slots td.num { text-align: right; white-space: nowrap; }
+  table.slots td.stg { font: 700 0.84rem var(--font-label); background: var(--soft); vertical-align: middle; white-space: nowrap; }
+  table.slots td.b { font-family: var(--font-label); font-size: 0.84rem; }
+  table.slots td.unit { color: var(--muted); font-size: 0.8rem; }
+  table.slots td.hi { font-weight: 700; }
+  table.slots tr.group-start > td { border-top: 2px solid var(--muted); }
+  table.slots tr.zero > td:not(.stg) { opacity: 0.45; }
+"""
 
-
-def render_legend() -> str:
-    items = [(_swatch(shape(8, 8, 5, kind)), label) for kind, label in DOT_LABELS.items()]
-    items += [
-        (_swatch(shape(8, 8, 5, "")), "그 외 fail"),
-        (_swatch('<line x1="8" y1="1" x2="8" y2="15" class="itick"/>'), "iteration 경계"),
-    ]
-    marks = "".join(f"<span>{sw}{esc(label)}</span>" for sw, label in items)
-    return f'<div class="legend"><div class="lgroup">{marks}</div></div>'
+PAGE_JS = """
+(function () {
+  var dataEl = document.getElementById("pt-data"), tip = document.getElementById("tip");
+  var svg = document.getElementById("ov-svg");
+  if (!svg) return;
+  var PTS = [];
+  try { PTS = JSON.parse(dataEl.textContent); } catch (err) { PTS = []; }
+  var pts = Array.prototype.slice.call(svg.querySelectorAll("[data-k]"));
+  var boxes = Array.prototype.slice.call(document.querySelectorAll("#ov-types input[type=checkbox]"));
+  var from = document.getElementById("ov-from"), to = document.getElementById("ov-to");
+  var out = document.getElementById("ov-count");
+  var rowCounts = Array.prototype.slice.call(svg.querySelectorAll("[data-rowcount]"));
+  var rowLabels = Array.prototype.slice.call(svg.querySelectorAll("[data-rowlabel]"));
+  var grpCounts = Array.prototype.slice.call(svg.querySelectorAll("[data-grpcount]"));
+  var slotCounts = Array.prototype.slice.call(document.querySelectorAll("[data-slotcount]"));
+  var slotLatest = Array.prototype.slice.call(document.querySelectorAll("[data-slotlatest]"));
+  var slotRows = Array.prototype.slice.call(document.querySelectorAll("[data-slotrow]"));
+  function apply() {
+    var on = {}, lo = parseInt(from.value, 10), hi = parseInt(to.value, 10);
+    if (lo > hi) { var t = lo; lo = hi; hi = t; }
+    var rowN = {}, grpN = {}, typeN = {}, slotN = {}, slotMax = {}, shown = 0;
+    boxes.forEach(function (b) { on[b.getAttribute("data-k")] = b.checked; });
+    pts.forEach(function (p) {
+      var k = p.getAttribute("data-k"), b = parseInt(p.getAttribute("data-b"), 10);
+      var bOk = b >= lo && b <= hi, ok = bOk && on[k];
+      if (bOk) typeN[k] = (typeN[k] || 0) + 1;
+      p.classList.toggle("off", !ok);
+      if (!ok) return;
+      shown++;
+      var r = p.getAttribute("data-r"), g = p.getAttribute("data-g"), s = p.getAttribute("data-slot");
+      var pct = parseFloat(p.getAttribute("data-p"));
+      rowN[r] = (rowN[r] || 0) + 1;
+      grpN[g] = (grpN[g] || 0) + 1;
+      slotN[s] = (slotN[s] || 0) + 1;
+      slotMax[s] = Math.max(slotMax[s] || 0, pct);
+    });
+    rowCounts.forEach(function (t) { t.textContent = rowN[t.getAttribute("data-rowcount")] || 0; });
+    rowLabels.forEach(function (t) { t.classList.toggle("dim", !rowN[t.getAttribute("data-rowlabel")]); });
+    grpCounts.forEach(function (t) { t.textContent = (grpN[t.getAttribute("data-grpcount")] || 0) + " fails"; });
+    slotCounts.forEach(function (td) { td.textContent = slotN[td.getAttribute("data-slotcount")] || 0; });
+    slotLatest.forEach(function (td) {
+      var s = td.getAttribute("data-slotlatest");
+      td.textContent = slotN[s] ? Math.round(slotMax[s]) + "%" : "\\u2013";
+    });
+    slotRows.forEach(function (tr) { tr.classList.toggle("zero", !slotN[tr.getAttribute("data-slotrow")]); });
+    boxes.forEach(function (b) {
+      var c = b.parentNode.querySelector(".c");
+      if (c) c.textContent = typeN[b.getAttribute("data-k")] || 0;
+    });
+    out.textContent = shown + " / " + pts.length + "\\uac74 \\ud45c\\uc2dc";
+    hide();
+  }
+  var hot = null;
+  function esc(s) {
+    return String(s == null ? "" : s).replace(/[&<>"]/g, function (c) {
+      return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c];
+    });
+  }
+  function nearest(evt) {
+    var m = svg.getScreenCTM();
+    if (!m) return null;
+    var pt = svg.createSVGPoint();
+    pt.x = evt.clientX; pt.y = evt.clientY;
+    var p = pt.matrixTransform(m.inverse()), lim = 14 / (m.a || 1), best = null, bd = Infinity, near = 0;
+    pts.forEach(function (el) {
+      if (el.classList.contains("off")) return;
+      var dx = parseFloat(el.getAttribute("data-cx")) - p.x, dy = parseFloat(el.getAttribute("data-cy")) - p.y;
+      var d = Math.sqrt(dx * dx + dy * dy);
+      if (d <= lim) { near++; if (d < bd) { bd = d; best = el; } }
+    });
+    return best ? { el: best, near: near } : null;
+  }
+  function hide() {
+    if (tip) tip.hidden = true;
+    if (hot) { hot.classList.remove("hot"); hot = null; }
+  }
+  function show(hit, evt) {
+    var d = PTS[parseInt(hit.el.getAttribute("data-i"), 10)];
+    if (!d || !tip) { hide(); return; }
+    tip.innerHTML =
+      '<span class="cause">' + esc(d.c) + "</span>" +
+      '<span><span class="k">reason</span><span class="m">' + esc(d.rs) + "</span></span>" +
+      '<span><span class="k">bin</span><span class="m">' + esc(d.bin) + " \\u2192 \\ucd5c\\uc885 " + esc(d.rb) + "</span></span>" +
+      '<span><span class="k">\\uc704\\uce58</span>' + esc(d.w) + (d.f ? ' <span class="m">[' + esc(d.f) + ".bin]</span>" : "") + "</span>" +
+      '<span><span class="k">\\ubc1c\\uc0dd</span>' + esc(d.t) + "</span>" +
+      '<span><span class="k">\\uce74\\ub4dc</span><span class="m">' + esc(d.s) + "</span> \\u00b7 " + esc(d.b) + " \\u00b7 " + esc(d.d) + "</span>" +
+      (hit.near > 1 ? '<span class="more">\\uc774 \\uadfc\\ucc98\\uc5d0 ' + (hit.near - 1) + "\\uac74 \\ub354 \\uc788\\uc74c</span>" : "");
+    tip.hidden = false;
+    var pad = 14, w = tip.offsetWidth, h = tip.offsetHeight, vw = window.innerWidth, vh = window.innerHeight;
+    var x = evt.clientX + pad, y = evt.clientY + pad;
+    if (x + w > vw - 8) x = evt.clientX - w - pad;
+    if (y + h > vh - 8) y = evt.clientY - h - pad;
+    tip.style.left = Math.max(8, Math.min(x, vw - w - 8)) + "px";
+    tip.style.top = Math.max(8, y) + "px";
+    if (hot !== hit.el) {
+      if (hot) hot.classList.remove("hot");
+      hot = hit.el; hot.classList.add("hot");
+    }
+  }
+  svg.addEventListener("pointermove", function (e) {
+    if (e.pointerType !== "mouse") return;
+    var h = nearest(e);
+    if (h) show(h, e); else hide();
+  });
+  svg.addEventListener("pointerleave", function (e) { if (e.pointerType === "mouse") hide(); });
+  svg.addEventListener("pointerdown", function (e) {
+    var h = nearest(e);
+    if (h) show(h, e); else hide();
+  });
+  document.addEventListener("pointerdown", function (e) {
+    if (!(e.target.closest && e.target.closest("#ov-svg"))) hide();
+  });
+  window.addEventListener("scroll", hide, { passive: true });
+  document.addEventListener("keydown", function (e) { if (e.key === "Escape") hide(); });
+  boxes.forEach(function (b) { b.addEventListener("change", apply); });
+  from.addEventListener("change", apply);
+  to.addEventListener("change", apply);
+  document.getElementById("ov-all").addEventListener("click", function () { boxes.forEach(function (b) { b.checked = true; }); apply(); });
+  document.getElementById("ov-none").addEventListener("click", function () { boxes.forEach(function (b) { b.checked = false; }); apply(); });
+  apply();
+})();
+"""
 
 
 def render_html(site: str, rows: list[dict]) -> str:
     groups = group_rows(rows)
-    n_wl = len({r["_wl"] for r in rows})
-    axis = "워크로드 수행시간 대비 Fail 발생시간 % (예: 790s / 1580s = 50%)"
-    chart = (f'<div class="card">{render_svg(groups, axis)}</div>' if groups
+    svg, points = render_svg(groups) if groups else ("", [])
+    src = Counter(r["_src"] for r in rows)
+    n_unique = len({name for wls in WORKLOADS.values() for _, name in wls})
+    n_failed = len({r["_wl"] for r in rows})
+    kpis = (
+        '<div class="kpis">'
+        f'<span>workload 수행 중 발생한 <b>{len(rows)}</b>개 fail '
+        f'<span class="q">1st {src.get("1st", 0)} · retest {src.get("retest", 0)}</span></span>'
+        f'<span><b>{n_unique}</b> workloads <span class="q">fail 발생 {n_failed}종</span></span>'
+        '</div>'
+    )
+    legend = ('<div class="legend"><span><svg viewBox="0 0 22 14" width="22" height="14" aria-hidden="true">'
+              '<line class="itick" x1="11" y1="1" x2="11" y2="13"/></svg>iteration 경계</span></div>')
+    chart = (f'<div class="scroll">{svg}</div>' if groups
              else "<p>표시할 워크로드 fail 데이터가 없습니다.</p>")
-    body = chart + f'<div class="scroll">{render_table(groups)}</div>'
-    return f"""<!DOCTYPE html><html lang="ko"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{esc(site)} · fail timing by workload</title><style>
- /* --t1..--t8: the validated 8-hue categorical palette in its documented order, at
-    each hue's TEXT step; --t9 is the neutral 'rest' slot. The workload colour is
-    inked into the workload NAME (chart gutter + table), so these are not the mark
-    steps: every one is pushed until it clears 4.5:1 on its own surface (13px 600 is
-    not WCAG "large text"), keeping the same hue. The mark steps would read at 2.1:1
-    (c4) — that is why the colour used to sit in a chip beside the name.
-    Derived by walking each mark step's lightness (hue held) to the first value at
-    4.5:1, then re-separating c5 (adjacent to c4's ochre) until the adjacent pairs
-    clear the normal-vision floor. Adjacent CVD c4<->c3 lands at 7.8 (protan), inside
-    the 6-8 band that requires secondary encoding — here the encoding IS the name the
-    colour is painted on, so the workload is never identified by hue alone. */
- :root{{color-scheme:light;--page:#f9f9f7;--surface:#fcfcfb;--text:#0b0b0b;--secondary:#52514e;
-   --muted:#898781;--grid:#e1e0d9;--border:#c3c2b7;--head:#f2f1ec;
-   --oth:#52514e;--dot:#52514e;
-   --t1:#2874d0;--t2:#c05429;--t3:#12855c;--t4:#9e6a00;
-   --t5:#b23f7a;--t6:#008300;--t7:#4a3aa7;--t8:#d04241;--t9:#76756f;
-   --bin31:#e34948;--bin22:#0093b2;--golden:#4a3aa7;--invcmd:#008300;}}
- @media(prefers-color-scheme:dark){{:root{{color-scheme:dark;--page:#0d0d0d;--surface:#1a1a19;--text:#fff;
-   --secondary:#c3c2b7;--muted:#898781;--grid:#2c2c2a;--border:#4a4a47;--head:#232321;
-   --oth:#8b8a85;--dot:#b4b3ad;
-   --t1:#3987e5;--t2:#d95b2b;--t3:#199e70;--t4:#c98500;
-   --t5:#d55583;--t6:#4b914b;--t7:#9085e9;--t8:#e66767;--t9:#898781;
-   --bin31:#e66767;--bin22:#0e9ab8;--golden:#9085e9;--invcmd:#008300;}}}}
- *{{box-sizing:border-box}} body{{margin:0;padding:32px 24px 48px;background:var(--page);
-   color:var(--text);font-family:system-ui,-apple-system,"Segoe UI","Malgun Gothic",sans-serif;font-size:14px;line-height:1.5}}
- .wrap{{max-width:1240px;margin:0 auto}} h1{{font-size:20px;margin:0 0 4px}}
- .sub{{color:var(--secondary);margin:0 0 14px;font-size:13px}}
- .back{{display:inline-block;text-decoration:none;font-size:13px;font-weight:600;color:var(--secondary);
-   border:1px solid var(--border);border-radius:8px;padding:5px 12px;margin-bottom:14px}}
- .back:hover{{color:var(--text);border-color:var(--text)}}
- ul.note{{margin:6px 0 14px;padding-left:18px;color:var(--secondary);font-size:12.5px}}
- ul.note li{{margin:1px 0}}
- .card{{background:var(--surface);border:1px solid var(--grid);border-radius:12px;padding:16px 18px 6px;margin-bottom:16px}}
- .legend{{display:flex;gap:10px 26px;font-size:24px;color:var(--secondary);margin:0 0 18px 20px;flex-wrap:wrap}}
- .lgroup{{display:inline-flex;align-items:center;flex-wrap:wrap;gap:8px 20px;border:1px solid var(--grid);
-   border-radius:10px;padding:6px 16px;background:var(--surface)}}
- .lgroup b{{color:var(--muted);font-weight:600;font-size:22px;text-transform:uppercase;letter-spacing:.04em}}
- .legend span{{display:inline-flex;align-items:center;gap:10px;white-space:nowrap;font-variant-numeric:tabular-nums}}
- .mk{{overflow:visible;flex:none}}
- .grid{{stroke:var(--grid);stroke-width:1}} .track{{stroke:var(--border);stroke-width:1}}
- .itick{{stroke:var(--muted);stroke-width:1;stroke-dasharray:2 3;stroke-opacity:.55;fill:none}}
- .sep{{stroke:var(--border);stroke-width:1}} .stbar{{stroke:var(--secondary);stroke-width:3;stroke-linecap:round}}
- .stlab{{fill:var(--text);font-size:13px;font-weight:700}} .stsub{{fill:var(--muted);font-size:11px}}
- .axlab{{fill:var(--muted);font-size:20px;font-weight:600}} .axttl{{fill:var(--secondary);font-size:24px}}
- .wllab{{font-size:13px;font-weight:600}} .wlsub{{fill:var(--muted);font-size:11px}}
- /* one rule per slot, used by BOTH the svg row label (fill) and the table cell
-    (color) — the workload name is the coloured thing in both places */
- .t1{{fill:var(--t1);color:var(--t1)}} .t2{{fill:var(--t2);color:var(--t2)}}
- .t3{{fill:var(--t3);color:var(--t3)}} .t4{{fill:var(--t4);color:var(--t4)}}
- .t5{{fill:var(--t5);color:var(--t5)}} .t6{{fill:var(--t6);color:var(--t6)}}
- .t7{{fill:var(--t7);color:var(--t7)}} .t8{{fill:var(--t8);color:var(--t8)}}
- .t9{{fill:var(--t9);color:var(--t9)}}
- /* marks: a neutral dot by default; f31 / f22 carry a hue, golden / invcmd a hue AND
-    a shape (diamond / triangle). The four mark colours + the neutral were validated
-    all-pairs against both surfaces: the worst pairs are invcmd<->f31 (dE 7.2 protan,
-    light) and golden<->f22 (dE 7.0 deutan, dark), both inside the 6-8 CVD band that
-    is legal only with secondary encoding — the shape IS that encoding, so neither
-    kind is ever identified by hue alone (and the legend names all four). */
- .dot{{fill:var(--dot);fill-opacity:.7;stroke:var(--surface);stroke-width:1}}
- .dot.f31{{fill:var(--bin31);fill-opacity:.9}} .dot.f22{{fill:var(--bin22);fill-opacity:.95}}
- .dot.golden{{fill:var(--golden);fill-opacity:.9}} .dot.invcmd{{fill:var(--invcmd);fill-opacity:.9}}
- .scroll{{overflow-x:auto;border:1px solid var(--grid);border-radius:10px}}
- table{{border-collapse:collapse;width:100%;background:var(--surface);font-variant-numeric:tabular-nums}}
- th{{background:var(--head);text-align:right;font-size:12px;font-weight:600;color:var(--secondary);padding:9px 12px;white-space:nowrap;border-bottom:1px solid var(--border)}}
- th:first-child,th:nth-child(2),th:nth-child(3),td.b,td.stg,td.unit{{text-align:left}}
- td{{padding:8px 12px;border-top:1px solid var(--grid)}}
- td.num{{text-align:right;white-space:nowrap}} td.b{{font-weight:600}}
- td.stg{{font-weight:700;background:var(--head);white-space:nowrap;vertical-align:middle}}
- td.unit{{color:var(--secondary);font-size:12px}} td.src{{color:var(--secondary);font-size:12px}}
- tr.group-start > td{{border-top:2px solid var(--border)}}
- /* fail 0건 슬롯: 표에는 남기되 색은 유지한 채 흐리게 */
- tr.zero > td{{opacity:.5}} tr.zero td.hi{{font-weight:600;color:var(--muted)}}
- td.hi{{font-weight:700;color:var(--text)}}
-</style></head><body><div class="wrap">
-<a class="back" href="result.html">&larr; SRT Result</a>
-<h1>{esc(site)} — fail timing <span style="font-weight:400;color:var(--muted);font-size:14px">({len(rows)} fails)</span></h1>
-<ul class="note">
- <li>workload 수행 중 발생한 fail만 집계 (진입 전 fail 제외)</li>
- <li>excluded·retest run의 fail도 함께 집계 (단, 중단된 run = bin f99-99 는 제외)</li>
- <li>워크로드 .bin 파일 자체를 못 연 run(설비 문제)의 fail은 제외</li>
- <li>아래 표는 설정된 workload 전부를 나열 — fail 0건 슬롯은 흐리게 (차트에는 점이 없어 미표시)</li>
-</ul>
-{render_legend()}
-{body}
-</div></body></html>
-"""
+    pt_json = json.dumps(points, ensure_ascii=False, separators=(",", ":")).replace("</", "<\\/")
+    return (
+        '<!DOCTYPE html><html lang="ko"><head><meta charset="utf-8">\n'
+        '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
+        f'<title>{esc(site)} · fail timing</title>\n'
+        '<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Space+Mono:wght@400;700&display=swap">\n'
+        f"<style>{PAGE_CSS}</style></head><body>\n<div class=\"wrap\">\n"
+        '<a class="back" href="result.html">&larr; SRT Result</a>\n'
+        f'<h1>{esc(site)} — fail timing</h1>\n'
+        f"{kpis}\n{render_filters(rows) if rows else ''}\n{legend}\n{chart}\n"
+        f'<div class="scroll">{render_table(rows)}</div>\n'
+        "</div>\n"
+        '<div class="tip" id="tip" role="tooltip" hidden></div>\n'
+        f'<script type="application/json" id="pt-data">{pt_json}</script>\n'
+        f"<script>{PAGE_JS}</script>\n</body></html>\n"
+    )
 
 
 def main(site: str = common.DEFAULT_SITE) -> int:
@@ -607,7 +727,10 @@ def main(site: str = common.DEFAULT_SITE) -> int:
     if not fail_csv.is_file():
         print(f"fail.csv not found for site '{site}': {fail_csv}")
         return 1
-    rows = load(fail_csv)
+    loaded = load(fail_csv)
+    rows = [r for r in loaded if r["_src"] not in DROP_SOURCES]
+    if len(rows) != len(loaded):
+        print(f"  dropped {len(loaded) - len(rows)} fail(s) from {', '.join(sorted(DROP_SOURCES))} runs")
     out_path = data_dir / "viewer" / "fail_timing.html"
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(render_html(site, rows), encoding="utf-8")

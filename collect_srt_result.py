@@ -207,6 +207,10 @@ def render_summary_table(builds: dict[str, dict]) -> str:
         return "<br>".join(html.escape(v) for v in sorted(v for v in s if v)) \
             or '<span class="empty">&ndash;</span>'
 
+    def build_tag(name: str) -> str:
+        t = common.BUILD_TAGS.get(name)
+        return f' <span class="btag">{html.escape(t)}</span>' if t else ""
+
     def row_cells(name: str, b: dict, tag: str) -> str:
         grades = "/".join(str(b[g]) for g in GRADES)  # e.g. 68/2/1/0
         # versions are per-build only; the Total row leaves them blank.
@@ -216,7 +220,7 @@ def render_summary_table(builds: dict[str, dict]) -> str:
             ver_cells = [f'<td class="ver">{ver(b["fw_versions"])}</td>',
                          f'<td class="ver">{ver(b["srt_versions"])}</td>']
         tds = [
-            f'<td class="build">{html.escape(name)}</td>',
+            f'<td class="build">{html.escape(name)}{build_tag(name)}</td>',
             f'<td class="num">{b["input"]}</td>',
             f'<td class="num pass">{b["pass"]}</td>',
             f'<td class="num fail">{b["fail"]}</td>',

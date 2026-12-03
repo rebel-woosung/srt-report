@@ -75,6 +75,9 @@ WEEK_SERIAL_SPLITS = {
     "18": [(52618001, 52618007, "DVT3"), (52618008, 52618045, "DVT4")],
     "37": [(52637001, 52637082, "DVT14"), (52637083, 52637162, "DVT15")],
 }
+BUILD_TAGS = {
+    "DVT11": "Bracket 변경",
+}
 
 # --- report validity filter (which reports are loaded into the dataset) -----
 VALID_WORKLOAD_DIR = "/data/rbcn/rb-srt-main-engine/workload"
@@ -113,6 +116,14 @@ EXCLUDED_REPORTS = {
     "RBLN-CR13_SRT_20260824T160142_rbln-suma-srt-02",
     "RBLN-CR13_SRT_20260924T095531_rbln-suma-srt-03",
     "RBLN-CR13_SRT_20261110T094705_rebel-05",
+    "RBLN-CR13_SRT_20261126T112213_rebel-10",
+    "RBLN-CR13_SRT_20261126T112713_rebel-07",
+    "RBLN-CR13_SRT_20261126T112721_rebel-11",
+    "RBLN-CR13_SRT_20261126T112722_rebel-06",
+    "RBLN-CR13_SRT_20261126T112723_rebel-05",
+    "RBLN-CR13_SRT_20261126T112730_rebel-12",
+    "RBLN-CR13_SRT_20261126T112735_rebel-09",
+    "RBLN-CR13_SRT_20261126T112740_rebel-08",
 }
 
 
@@ -229,7 +240,9 @@ SITES = {
                    "data": "~/script/srt/data/sangdaewon",
                    "since": None,
                    "only_servers": SANGDAEWON_SERVER_RE,
-                   "workload_dir": "/home/rebellions/shw/Vector/26_11_10",
+                   "workload_dirs": {"/home/rebellions/shw/Vector/26_11_10",
+                                     "/home/rebellions/shw/Vector/26_11_26"},
+                   "optional_stages": {"record_results"},
                    "allow_empty_bin": True},
 }
 
@@ -248,8 +261,8 @@ def site_has_server(site: str, server: str) -> bool:
     return True
 
 
-def site_workload_dir(site: str) -> str:
-    return SITES[site].get("workload_dir", VALID_WORKLOAD_DIR)
+def site_workload_dirs(site: str) -> set[str]:
+    return SITES[site].get("workload_dirs", {VALID_WORKLOAD_DIR})
 
 
 def site_paths(site: str) -> tuple[Path, Path]:
@@ -350,11 +363,11 @@ def report_reject_reason(report_dir: Path, site: str) -> str | None:
       * any device bin in TEST_RESULT_*.json is empty (incomplete binning), unless
         the site sets allow_empty_bin (its runs never bin; see unbinned_result);
       * test_config.json is missing/unreadable (can't confirm the conditions);
-      * test_config.json has a workload_dir that is SET but != site_workload_dir(site)
+      * test_config.json has a workload_dir that is SET but not in site_workload_dirs(site)
         (VALID_WORKLOAD_DIR unless the site overrides it).
         (A missing/empty workload_dir is kept: older reports predate the field.)
       * REJECT_DISABLED_STAGES or more of its stages have enable=false (a partial
-        run, not a full SRT).
+        run, not a full SRT); the site's optional_stages are not counted.
     A run in FORCE_INCLUDE_REPORTS bypasses all of these."""
     if is_force_included_report(report_dir.name):
         return None
@@ -372,13 +385,15 @@ def report_reject_reason(report_dir: Path, site: str) -> str | None:
     workload_dir = str(cfg.get("workload_dir", "")).strip()
     # Older reports predate the workload_dir field (missing/empty) -> keep them;
     # only reject when it is set and points somewhere other than the valid dir.
-    valid_dir = site_workload_dir(site)
-    if workload_dir and workload_dir != valid_dir:
-        return f"workload_dir != {valid_dir}"
+    valid_dirs = site_workload_dirs(site)
+    if workload_dir and workload_dir not in valid_dirs:
+        return f"workload_dir != {' / '.join(sorted(valid_dirs))}"
 
     stages = cfg.get("stages", {})
+    optional = SITES[site].get("optional_stages", set())
     disabled = [n for n, v in stages.items()
-                if isinstance(v, dict) and not v.get("enable", True)] if isinstance(stages, dict) else []
+                if isinstance(v, dict) and not v.get("enable", True) and n not in optional
+                ] if isinstance(stages, dict) else []
     if len(disabled) >= REJECT_DISABLED_STAGES:
         return f"{len(disabled)} stages disabled ({', '.join(disabled)})"
     return None

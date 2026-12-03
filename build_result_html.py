@@ -10,7 +10,8 @@ Merges what used to be two pages into one:
 
 Weeks accumulate over time, so both sections are ordered most-recent-first: the
 summary table grows downward with the newest build on top, and the fail-case build
-sidebar puts the newest build first (and selects it by default). A sticky top nav jumps
+sidebar puts the newest build first (its buttons set the Build From / To range, whole
+range by default). A sticky top nav jumps
 between the two sections.
 
 Both sections read the SAME authority (collect_srt_result.device_stats over
@@ -43,6 +44,7 @@ CSS = """
     --page: #f9f9f7; --surface: #fcfcfb; --text: #0b0b0b; --secondary: #52514e;
     --muted: #898781; --grid: #e1e0d9; --group-border: #c3c2b7; --head-bg: #f2f1ec;
     --build-bg: #f2f1ec; --pass: #1a7f37; --fail: #c0362c; --warn: #8a6100;
+    --tag-bg: #dbe7fd; --tag-text: #1747b5;
   }
   @media (prefers-color-scheme: dark) {
     :root {
@@ -50,6 +52,7 @@ CSS = """
       --page: #0d0d0d; --surface: #1a1a19; --text: #ffffff; --secondary: #c3c2b7;
       --muted: #898781; --grid: #2c2c2a; --group-border: #4a4a47; --head-bg: #232321;
       --build-bg: #232321; --pass: #3fb950; --fail: #f85149; --warn: #d29922;
+      --tag-bg: #1d3461; --tag-text: #a5c8ff;
     }
   }
   * { box-sizing: border-box; }
@@ -103,6 +106,9 @@ CSS = """
   .summary-section thead th { text-align: right; }
   .summary-section thead th:first-child { text-align: left; }
   .summary-section td.build { background: var(--build-bg); font-weight: 600; white-space: nowrap; }
+  .summary-section .btag { display: block; width: fit-content; margin-top: 3px; padding: 1px 7px;
+    border-radius: 8px; background: var(--tag-bg); color: var(--tag-text);
+    font-size: 10px; font-weight: 700; line-height: 1.4; }
   .summary-section td.num { text-align: right; white-space: nowrap; }
   .summary-section td.ver { text-align: right; white-space: nowrap; color: var(--secondary);
     font-variant-numeric: tabular-nums; line-height: 1.2; }
@@ -187,6 +193,10 @@ CSS = """
     border: 1px solid color-mix(in srgb, var(--fail) 40%, transparent); border-radius: 4px;
     padding: 0 6px; }
   .fail-toggle:hover, tr.open .fail-toggle, .fail-toggle.open { background: color-mix(in srgb, var(--fail) 12%, transparent); }
+  .fail-toggle.plain { border-color: var(--grid); }
+  .fail-toggle.plain:hover, .fail-toggle.plain.open { background: var(--head-bg); border-color: var(--group-border); }
+  .summary-section .dtable .rpass { color: var(--pass); font-weight: 700; }
+  .summary-section .dtable .rfail { color: var(--fail); font-weight: 700; }
   .hist-section tbody tr.hdetail { display: none; }
   .hist-section tbody tr.hdetail.open { display: table-row; }
   .hist-section tr.hdetail > td { padding: 4px 12px 12px 40px; background: var(--head-bg); border-top: 0; }
@@ -225,14 +235,14 @@ SUMMARY_FILTER_JS = """
       if (!b) {
         b = builds[d.build] = { input: 0, pass: 0, fail: 0, first_fail: 0, retest: 0,
           second_fail: 0, fw: new Set(), srt: new Set(), week_num: d.week_num,
-          first_list: [], second_list: [] };
+          first_list: [], retest_list: [], second_list: [] };
         GRADES.forEach(function (g) { b[g] = 0; });
       }
       b.input++;
       if (d.result === "Pass") b.pass++; else b.fail++;
       if (GRADES.indexOf(d.grade) >= 0) b[d.grade]++;
       if (d.first_fail) { b.first_fail++; b.first_list.push(d); }
-      if (d.retested) b.retest++;
+      if (d.retested) { b.retest++; b.retest_list.push(d); }
       if (d.second_fail) { b.second_fail++; b.second_list.push(d); }
       if (d.fw_version) b.fw.add(d.fw_version);
       if (d.srt_version) b.srt.add(d.srt_version);
@@ -240,10 +250,42 @@ SUMMARY_FILTER_JS = """
     return builds;
   }
   var DETAIL_HEAD = ["serial", "slot", "bin", "reason", "stage", "workload", "fail_at", "run"];
-  function toggleCell(n, kind, list) {
+  function toggleCell(n, kind, list, plain) {
     if (!n || !list || !list.length) return '<td class="num">' + n + '</td>';
-    return '<td class="num"><button type="button" class="fail-toggle" data-kind="' + kind +
-      '">' + n + '</button></td>';
+    return '<td class="num"><button type="button" class="fail-toggle' + (plain ? ' plain' : '') +
+      '" data-kind="' + kind + '">' + n + '</button></td>';
+  }
+  var RETEST_HEAD = ["serial", "1st fail", "1st stage", "retest result", "retest run"];
+  function retestRow(list, showBuild) {
+    if (!list || !list.length) return "";
+    var empty = '<span class="empty">&ndash;</span>';
+    var head = (showBuild ? ["build"] : []).concat(RETEST_HEAD);
+    var devs = list.slice().sort(function (a, b) {
+      return a.serial < b.serial ? -1 : a.serial > b.serial ? 1 : 0;
+    });
+    var lines = devs.map(function (d) {
+      var f1 = d.fails1 || [];
+      var first = f1.length ? f1.map(function (ev) {
+        return '<b>' + esc(ev.bin || "") + '</b> ' + esc(ev.reason || "") +
+          (ev.fail_detail ? ' <span class="sub">(' + esc(ev.fail_detail) + ')</span>' : "");
+      }).join("<br>") : empty;
+      var stage = f1.length ? f1.map(function (ev) { return esc(ev.stage || ""); }).join("<br>") : empty;
+      var res;
+      if (d.result === "Pass") {
+        res = '<span class="rpass">Pass</span>' + (d.grade ? ' <span class="sub">' + esc(d.grade) + '</span>' : "");
+      } else {
+        var f2 = d.fails2 || [];
+        res = '<span class="rfail">Fail</span>' + (f2.length
+          ? ' <b>' + esc(f2[0].bin || "") + '</b> ' + esc(f2[0].reason || "") +
+            (f2[0].fail_detail ? ' <span class="sub">(' + esc(f2[0].fail_detail) + ')</span>' : "")
+          : "");
+      }
+      return '<tr>' + (showBuild ? td(d.build) : "") + td(d.serial) + '<td>' + first + '</td><td>' +
+        stage + '</td><td>' + res + '</td>' + td(d.retest_run) + '</tr>';
+    });
+    return '<tr class="sdetail" data-kind="retest"><td colspan="10"><table class="dtable"><thead><tr>' +
+      head.map(function (h) { return '<th>' + esc(h) + '</th>'; }).join("") +
+      '</tr></thead><tbody>' + lines.join("") + '</tbody></table></td></tr>';
   }
   function td(v) {
     return '<td>' + (v ? esc(v) : '<span class="empty">&ndash;</span>') + '</td>';
@@ -271,22 +313,27 @@ SUMMARY_FILTER_JS = """
       head.map(function (h) { return '<th>' + esc(h) + '</th>'; }).join("") +
       '</tr></thead><tbody>' + lines.join("") + '</tbody></table></td></tr>';
   }
+  function buildTag(name) {
+    var t = BUILD_TAGS[name];
+    return t ? ' <span class="btag">' + esc(t) + '</span>' : "";
+  }
   function rowCells(name, b, tag) {
     var grades = GRADES.map(function (g) { return b[g]; }).join("/");
     var ver = tag === "total"
       ? '<td class="ver"></td><td class="ver"></td>'
       : '<td class="ver">' + verCell(b.fw) + '</td><td class="ver">' + verCell(b.srt) + '</td>';
     return '<tr class="' + tag + '">' +
-      '<td class="build">' + esc(name) + '</td>' +
+      '<td class="build">' + esc(name) + buildTag(name) + '</td>' +
       '<td class="num">' + b.input + '</td>' +
       '<td class="num pass">' + b.pass + '</td>' +
       '<td class="num fail">' + b.fail + '</td>' +
       '<td class="num">' + grades + '</td>' +
       toggleCell(b.first_fail, "first", b.first_list) +
-      '<td class="num">' + b.retest + '</td>' +
+      toggleCell(b.retest, "retest", b.retest_list, true) +
       toggleCell(b.second_fail, "second", b.second_list) +
       ver + '</tr>' +
       detailRow("first", b.first_list, tag === "total") +
+      retestRow(b.retest_list, tag === "total") +
       detailRow("second", b.second_list, tag === "total");
   }
   function render(devs) {
@@ -301,7 +348,7 @@ SUMMARY_FILTER_JS = """
       numKeys.forEach(function (k) {
         total[k] = names.reduce(function (s, n) { return s + builds[n][k]; }, 0);
       });
-      ["first_list", "second_list"].forEach(function (k) {
+      ["first_list", "retest_list", "second_list"].forEach(function (k) {
         total[k] = names.reduce(function (s, n) { return s.concat(builds[n][k]); }, []);
       });
       rows.push(rowCells("Total", total, "total"));
@@ -391,15 +438,31 @@ def render_html(devices: list[dict], builds: dict[str, dict], rows: list[dict],
             "run": m.group("host") if m else r.get("run", ""),
         })
 
+    retest_fail_run: dict[str, str] = {}
+    for r in sorted(rows, key=lambda r: r.get("fail_at", "")):
+        if (r.get("round") or "1st") == "2nd":
+            retest_fail_run[r.get("serial_number", "")] = r.get("run", "")
+
+    def retest_run(d: dict) -> str:
+        """``host · MM-DD HH:MM`` of the device's retest run (its passing run, else its round-2 fail run)."""
+        if not d["retested"]:
+            return ""
+        run = d.get("pass_run", "") if d["result"] == "Pass" else retest_fail_run.get(d["serial"], "")
+        m = bhh.RUN_NAME_RE.search(run)
+        if not m:
+            return run
+        ts = m.group("ts")
+        return f'{m.group("host")} · {ts[4:6]}-{ts[6:8]} {ts[9:11]}:{ts[11:13]}'
+
     # per-device rows for the client-side date filter (see SUMMARY_FILTER_JS)
     devices_json = json.dumps([
         {"build": d["build"], "week_num": common.build_order(d["serial"]), "result": d["result"],
          "grade": d.get("grade", ""), "first_fail": d["first_fail"], "retested": d["retested"],
          "second_fail": d["second_fail"], "fw_version": d.get("fw_version", ""),
          "srt_version": d.get("srt_version", ""), "end_time": d.get("end_time", ""),
-         "serial": d["serial"],
-         "fails1": fail_events.get((d["serial"], "1st"), []) if d["first_fail"] else [],
-         "fails2": fail_events.get((d["serial"], "2nd"), []) if d["second_fail"] else []}
+         "serial": d["serial"], "retest_run": retest_run(d),
+         "fails1": fail_events.get((d["serial"], "1st"), []) if d["first_fail"] or d["retested"] else [],
+         "fails2": fail_events.get((d["serial"], "2nd"), []) if d["second_fail"] or d["retested"] else []}
         for d in devices
     ], ensure_ascii=False)
 
@@ -445,6 +508,7 @@ def render_html(devices: list[dict], builds: dict[str, dict], rows: list[dict],
   </div>"""
 
     script = ("<script>\nconst SUMMARY_DEVICES = " + devices_json + ";\n"
+              + "const BUILD_TAGS = " + json.dumps(common.BUILD_TAGS, ensure_ascii=False) + ";\n"
               + SUMMARY_FILTER_JS + HISTORY_FAIL_JS + "</script>")
 
     return (

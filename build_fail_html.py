@@ -52,9 +52,12 @@ from __future__ import annotations
 import argparse
 import csv
 import html
+import re
+from collections import Counter
 from pathlib import Path
 
 import build_fail_data as bfd
+import build_fail_timing as bft
 import collect_srt_result as csr
 import common
 
@@ -74,12 +77,14 @@ NUM_KEYS = {"elapsed_s", "card_temp", "hbm_temp", "inlet_temp"}  # right-aligned
 # 펼치기 is on (CSS hides/shows the ``xcol`` cells; see col_class and the .xcol rules).
 EXPAND_ONLY_KEYS = {"elapsed_s", "card_temp", "hbm_temp"}
 ENHANCED_STAGE = "enhanced_stress"  # the graded-away stress fail; hidden when a subsequent fail exists
+TOP_FAIL_TYPES = 15
+TEST_UNIT_REASON_RE = re.compile(r"^ERR_TEST_UNIT_\d+$")
 
 # Build sidebar + collapse/expand toggle, shared by fail.html and result.html (plain
-# string). CSS-only: hidden radios pick the build, a hidden checkbox expands. On a wide
-# viewport the sidebar hangs in the left gutter so the table keeps the full 1240px measure.
+# string). The sidebar buttons set the Build From / To range (FAIL_FILTER_JS); a hidden
+# checkbox expands. On a wide viewport the sidebar hangs in the left gutter so the table
+# keeps the full 1240px measure.
 FAIL_LAYOUT_CSS = """
-  .failwrap > input[type="radio"],
   .failwrap > input[type="checkbox"] { position: absolute; opacity: 0; width: 0; height: 0; }
   .fail-layout { display: flex; gap: 20px; align-items: flex-start; }
   @media (min-width: 1540px) { .fail-layout { margin-left: -124px; } }
@@ -88,13 +93,16 @@ FAIL_LAYOUT_CSS = """
   .sgroup + .sgroup { margin-top: 14px; }
   .sgroup-title { font-size: 11px; font-weight: 700; letter-spacing: .06em; color: var(--muted);
     padding: 0 10px 4px; }
-  .sidebar label { display: block; padding: 5px 10px; cursor: pointer; font-size: 13px;
-    font-weight: 600; color: var(--secondary); white-space: nowrap;
-    font-variant-numeric: tabular-nums; border-left: 2px solid transparent;
+  .sidebar .sbtn { display: block; width: 100%; text-align: left; padding: 5px 10px; cursor: pointer;
+    font: inherit; font-size: 13px; font-weight: 600; color: var(--secondary); white-space: nowrap;
+    font-variant-numeric: tabular-nums; background: none; border: 0; border-left: 2px solid transparent;
     border-radius: 0 6px 6px 0; }
-  .sidebar label:hover { color: var(--text); }
+  .sidebar .sbtn:hover { color: var(--text); }
+  .sidebar .sbtn.on { color: var(--text); background: var(--head-bg); border-left-color: var(--text); }
+  .sidebar .sbtn:focus-visible { outline: 2px solid var(--group-border); outline-offset: -2px; }
   .fail-main { flex: 1; min-width: 0; position: relative; }
-  .panel { display: none; }
+  .panel { margin-bottom: 26px; }
+  .panel.out, .panel.zero { display: none; }
   .panel-head { font-size: 16px; font-weight: 700; line-height: 30px; margin: 0 0 10px; }
   .expand-btn { position: absolute; top: 0; right: 0; cursor: pointer; user-select: none;
     white-space: nowrap; font-size: 12px; font-weight: 600; color: var(--secondary);
@@ -109,6 +117,24 @@ FAIL_LAYOUT_CSS = """
   .failwrap th.xcol, .failwrap td.xcol { display: none; }
   #expand:checked ~ .fail-layout th.xcol,
   #expand:checked ~ .fail-layout td.xcol { display: table-cell; }
+  .fc-filters { display: flex; flex-wrap: wrap; align-items: end; gap: 8px 14px; margin: 0 0 16px;
+    padding: 10px 12px; border: 1px solid var(--grid); border-radius: 10px; background: var(--surface); }
+  .fc-filters label { display: grid; gap: 3px; font-size: 11px; font-weight: 600; color: var(--muted); }
+  .fc-filters select, .fc-filters input[type="search"], .fc-filters button { font: inherit; font-size: 13px;
+    color: var(--text); background: var(--surface); border: 1px solid var(--grid); border-radius: 6px;
+    padding: 4px 8px; color-scheme: light dark; }
+  .fc-filters input[type="search"] { width: 15rem; max-width: 100%; }
+  .fc-filters button { cursor: pointer; color: var(--secondary); font-weight: 600; }
+  .fc-filters button:hover { color: var(--text); border-color: var(--group-border); }
+  .fc-count { margin-left: auto; font-size: 12px; color: var(--secondary); font-variant-numeric: tabular-nums;
+    padding-bottom: 5px; }
+  .sidebar .sbtn .lc { float: right; font-weight: 400; font-size: 11px; color: var(--muted); }
+  .sidebar .sbtn.zero { opacity: .45; }
+  .sgroup-all { margin-bottom: 14px; }
+  .panel-head .pcount { font-size: 12px; font-weight: 600; color: var(--muted); margin-left: 8px; }
+  .fc-empty { color: var(--muted); font-size: 13px; margin: 0 0 12px; line-height: 30px; }
+  .failwrap tbody[hidden] { display: none; }
+  .failwrap tr.nomatch > td:not([rowspan]) { opacity: .38; }
   @media (max-width: 720px) {
     .fail-layout { flex-direction: column; gap: 12px; }
     .sidebar { position: static; width: 100%; max-height: none; display: flex; gap: 12px;
@@ -116,8 +142,93 @@ FAIL_LAYOUT_CSS = """
     .sgroup { display: flex; align-items: center; }
     .sgroup + .sgroup { margin-top: 0; }
     .sgroup-title { padding: 0 4px 0 0; }
-    .sidebar label { border-left: 0; border-radius: 6px; }
+    .sgroup-all { margin-bottom: 0; }
+    .sidebar .sbtn { width: auto; border-left: 0; border-radius: 6px; }
+    .sidebar .sbtn .lc { float: none; margin-left: 4px; }
   }
+"""
+
+FAIL_FILTER_JS = """
+(function () {
+  var wrap = document.querySelector(".failwrap");
+  var from = document.getElementById("fc-from");
+  if (!wrap || !from) return;
+  var to = document.getElementById("fc-to"), kind = document.getElementById("fc-kind"),
+      vec = document.getElementById("fc-vec"), q = document.getElementById("fc-q"),
+      out = document.getElementById("fc-count"), empty = document.getElementById("fc-empty");
+  var panels = Array.prototype.slice.call(wrap.querySelectorAll(".panel[data-b]"));
+  var btns = Array.prototype.slice.call(wrap.querySelectorAll(".sidebar .sbtn"));
+  var listed = {};
+  Array.prototype.forEach.call(kind.options, function (o) { if (o.value && o.value !== "__other") listed[o.value] = true; });
+  function kindOk(tr, k) {
+    if (!k) return true;
+    var t = tr.getAttribute("data-k");
+    return k === "__other" ? !listed[t] : t === k;
+  }
+  function apply() {
+    var lo = parseInt(from.value, 10), hi = parseInt(to.value, 10);
+    if (lo > hi) { var t = lo; lo = hi; hi = t; }
+    var k = kind.value, v = vec.value, text = q.value.trim().toLowerCase(), active = !!(k || v || text);
+    var nDev = 0, nEv = 0, total = 0, perB = {};
+    panels.forEach(function (p) {
+      var b = parseInt(p.getAttribute("data-b"), 10), inRange = b >= lo && b <= hi, shown = 0;
+      Array.prototype.forEach.call(p.querySelectorAll("tbody.dev"), function (tb) {
+        var any = false;
+        Array.prototype.forEach.call(tb.querySelectorAll("tr[data-k]"), function (tr) {
+          var ok = kindOk(tr, k) &&
+                   (!v || tr.getAttribute("data-v") === v) &&
+                   (!text || tr.getAttribute("data-q").indexOf(text) >= 0);
+          tr.classList.toggle("nomatch", active && !ok);
+          if (ok) { any = true; if (inRange && tr.classList.contains("eview")) nEv++; }
+        });
+        tb.hidden = !any;
+        if (any) shown++;
+      });
+      p.classList.toggle("out", !inRange);
+      p.classList.toggle("zero", shown === 0);
+      var pc = p.querySelector(".pcount");
+      if (pc) pc.textContent = shown + " devices";
+      if (inRange) nDev += shown;
+      perB[b] = shown;
+      total += shown;
+    });
+    var full = from.selectedIndex === 0 && to.selectedIndex === to.options.length - 1;
+    btns.forEach(function (bt) {
+      var key = bt.getAttribute("data-b");
+      var c = key === "all" ? total : (perB[parseInt(key, 10)] || 0);
+      bt.classList.toggle("zero", c === 0);
+      bt.classList.toggle("on", key === "all" ? full : (from.value === key && to.value === key));
+      var lc = bt.querySelector(".lc");
+      if (lc) lc.textContent = c;
+    });
+    if (empty) empty.hidden = nDev > 0;
+    out.textContent = nDev + " devices · " + nEv + " events";
+  }
+  btns.forEach(function (bt) {
+    bt.addEventListener("click", function () {
+      var key = bt.getAttribute("data-b");
+      if (key === "all") {
+        from.selectedIndex = 0;
+        to.selectedIndex = to.options.length - 1;
+      } else {
+        from.value = key;
+        to.value = key;
+      }
+      apply();
+    });
+  });
+  [from, to, kind, vec].forEach(function (el) { el.addEventListener("change", apply); });
+  q.addEventListener("input", apply);
+  document.getElementById("fc-reset").addEventListener("click", function () {
+    from.selectedIndex = 0;
+    to.selectedIndex = to.options.length - 1;
+    kind.value = "";
+    vec.value = "";
+    q.value = "";
+    apply();
+  });
+  apply();
+})();
 """
 
 
@@ -147,6 +258,43 @@ def stage_label(ev: dict) -> str:
     if n and m:
         return f"iteration({n}/{m})"
     return f"iteration({n})" if n else stage
+
+
+def vector_key(ev: dict) -> str:
+    """Vector filter key: ``stage|test unit``, or ``-`` outside any workload."""
+    unit = (ev.get("test_unit_no") or "").strip()
+    return f'{(ev.get("stage") or "").strip()}|{unit}' if unit.isdigit() else "-"
+
+
+def vector_label(ev: dict) -> str:
+    """``TU42 · gpt-oss-120b_b1_rsd4_0`` (slot workload, else the .bin actually run)."""
+    unit = (ev.get("test_unit_no") or "").strip()
+    if not unit.isdigit():
+        return bft.file_of(ev)
+    name = bft.SLOT.get(((ev.get("stage") or "").strip(), int(unit))) or bft.file_of(ev)
+    return f"TU{unit} · {name}" if name else f"TU{unit}"
+
+
+def fail_type(ev: dict) -> str:
+    """Fail type: f31 / f22 by bin, else fail_detail, else reason (ERR_TEST_UNIT_N merged)."""
+    binc = (ev.get("bin") or "").strip()
+    if binc in bft.DOT_BINS:
+        return bft.DOT_BINS[binc]
+    detail = (ev.get("fail_detail") or "").strip()
+    if detail:
+        return detail
+    reason = (ev.get("reason") or "").strip()
+    if TEST_UNIT_REASON_RE.match(reason):
+        return "ERR_TEST_UNIT_xx (상세 없음)"
+    return reason or "(reason 없음)"
+
+
+def event_attrs(ev: dict) -> str:
+    """Filter keys of one event row: fail type, vector and lower-cased search text."""
+    text = " ".join((ev.get(k) or "").strip() for k in ("serial_number", "reason", "bin")).lower()
+    return (f' data-k="{html.escape(fail_type(ev), quote=True)}"'
+            f' data-v="{html.escape(vector_key(ev), quote=True)}"'
+            f' data-q="{html.escape(text, quote=True)}"')
 
 
 def group_rows(rows: list[dict]) -> list[tuple[str, list[tuple[str, list[dict]]]]]:
@@ -274,13 +422,13 @@ def render_row_set(serial: str, events: list[dict], stat: dict, view_cls: str,
         return ""
     result = stat.get("result", "Fail")  # in fail.csv but unseen -> treat as Fail
     rcls = "result-pass" if result == "Pass" else "result-fail"
-    body = [(view_cls, event_cells(ev)) for ev in events]
+    body = [(view_cls, event_cells(ev), event_attrs(ev)) for ev in events]
     if extra_cells:
-        body.append((f"{view_cls} pass-row", extra_cells))
+        body.append((f"{view_cls} pass-row", extra_cells, ""))
     n = len(body)
     out: list[str] = []
-    for i, (cls, cells) in enumerate(body):
-        tds = [f'<tr class="{cls} group-start">' if i == 0 else f'<tr class="{cls}">']
+    for i, (cls, cells, attrs) in enumerate(body):
+        tds = [f'<tr class="{cls} group-start"{attrs}>' if i == 0 else f'<tr class="{cls}"{attrs}>']
         if i == 0:
             tds.append(f'<td class="serial" rowspan="{n}">{html.escape(serial)}</td>')
             tds.append(f'<td class="result {rcls}" rowspan="{n}">{html.escape(result)}</td>')
@@ -300,10 +448,61 @@ def render_week_rows(devices, stats: dict[str, dict]) -> str:
     for serial, events in devices:
         stat = stats.get(serial, {})
         collapsed, expanded = split_events(events)
-        out.append(render_row_set(serial, collapsed, stat, "cview"))
-        # the pass-run inlet temp row only exists in the expanded view
-        out.append(render_row_set(serial, expanded, stat, "eview", pass_cells(events, stat)))
-    return "\n".join(o for o in out if o)
+        rows = [render_row_set(serial, collapsed, stat, "cview"),
+                # the pass-run inlet temp row only exists in the expanded view
+                render_row_set(serial, expanded, stat, "eview", pass_cells(events, stat))]
+        out.append('<tbody class="dev">\n' + "\n".join(r for r in rows if r) + "\n</tbody>")
+    return "\n".join(out)
+
+
+def render_filters(rows: list[dict], grouped: list) -> str:
+    """Filter bar over the Fail Cases panels: Build From / To, fail type, vector, search."""
+    builds = sorted({(week_sort_key(devs), wk) for wk, devs in grouped})
+
+    def esc(s) -> str:
+        return html.escape(str(s), quote=True)
+
+    def build_opts(pick: int) -> str:
+        return "".join(f'<option value="{o}"{" selected" if i == pick else ""}>{esc(wk)}</option>'
+                       for i, (o, wk) in enumerate(builds))
+
+    types = sorted(Counter(fail_type(r) for r in rows).items(), key=lambda x: (-x[1], x[0]))
+    cut = types[TOP_FAIL_TYPES - 1][1] if len(types) > TOP_FAIL_TYPES else 0
+    top = [(t, n) for t, n in types if n >= cut]
+    rest = [(t, n) for t, n in types if n < cut]
+    kind_opts = "".join(f'<option value="{esc(t)}">{esc(t)} ({n})</option>' for t, n in top)
+    if rest:
+        kind_opts += (f'<option value="__other">그 외 {len(rest)}종 ({sum(n for _, n in rest)})</option>')
+    vectors: dict[str, tuple[str, int, str]] = {}
+    for r in rows:
+        key = vector_key(r)
+        if key != "-":
+            stage = (r.get("stage") or "").strip()
+            vectors.setdefault(key, (stage, int((r.get("test_unit_no") or "0").strip()), vector_label(r)))
+    vec_count = Counter(vector_key(r) for r in rows)
+    stage_rank = {s: i for i, s in enumerate(bft.STAGE_ORDER)}
+    by_stage: dict[str, list[tuple[int, str, str]]] = {}
+    for key, (stage, unit, label) in vectors.items():
+        by_stage.setdefault(stage, []).append((unit, key, label))
+    vec_opts = "".join(
+        f'<optgroup label="{esc(stage)}">'
+        + "".join(f'<option value="{esc(key)}">{esc(label)} ({vec_count[key]})</option>'
+                  for unit, key, label in sorted(items))
+        + "</optgroup>"
+        for stage, items in sorted(by_stage.items(), key=lambda x: stage_rank.get(x[0], 99)))
+    if vec_count.get("-"):
+        vec_opts += f'<option value="-">workload 밖 (installation · finalize 등) ({vec_count["-"]})</option>'
+    return (
+        '<div class="fc-filters" role="group" aria-label="Fail Cases 필터">'
+        f'<label for="fc-from">Build From<select id="fc-from">{build_opts(0)}</select></label>'
+        f'<label for="fc-to">Build To<select id="fc-to">{build_opts(len(builds) - 1)}</select></label>'
+        f'<label for="fc-kind">Fail 유형<select id="fc-kind"><option value="">전체</option>{kind_opts}</select></label>'
+        f'<label for="fc-vec">Vector<select id="fc-vec"><option value="">전체</option>{vec_opts}</select></label>'
+        '<label for="fc-q">검색<input type="search" id="fc-q" placeholder="card serial · reason · bin"></label>'
+        '<button type="button" id="fc-reset">초기화</button>'
+        '<span class="fc-count" id="fc-count" aria-live="polite"></span>'
+        "</div>"
+    )
 
 
 def build_family(week: str) -> str:
@@ -317,10 +516,9 @@ def build_family(week: str) -> str:
 def render_fail_tabs(rows: list[dict], stats: dict[str, dict]) -> tuple[str, str]:
     """(markup, dynamic_css) for the fail table with a left build sidebar and the
     collapse/expand toggle. Builds are ordered most-recent first and grouped by
-    family (PVT / DVT / Week) in the sidebar. The dynamic_css holds the per-build
-    ``:checked`` selectors (data-dependent) and must be placed in the page
-    ``<style>``. Self-contained: IDs ``wk*``/``expand`` and the ``.failwrap``
-    structure the selectors rely on all live inside the returned markup."""
+    family (PVT / DVT / Week) in the sidebar; the sidebar buttons are quick picks for
+    the Build From / To filter, and the panels shown are the builds in that range.
+    dynamic_css is empty now (kept so callers can still place it in ``<style>``)."""
     grouped = sorted(group_rows(rows), key=lambda x: week_sort_key(x[1]), reverse=True)
 
     # the device columns carry col_class too, so the expand-only ones (xcol) hide and
@@ -333,43 +531,40 @@ def render_fail_tabs(rows: list[dict], stats: dict[str, dict]) -> tuple[str, str
         for key, label in EVENT_COLUMNS
     )
 
-    # one radio + sidebar label + panel per build; a single checkbox drives collapse/expand.
-    radios, panels, show_sel, active_sel = [], [], [], []
+    # one sidebar button + panel per build, plus "전체"; the buttons only set the
+    # Build From / To range, and the panels shown are always the builds in that range.
+    panels: list[str] = []
     families: dict[str, list[str]] = {}
-    for i, (wk, devices) in enumerate(grouped):
-        radios.append(f'<input type="radio" name="wk" id="wk{i}"{" checked" if i == 0 else ""}>')
+    for wk, devices in grouped:
+        order = week_sort_key(devices)
         families.setdefault(build_family(wk), []).append(
-            f'<label for="wk{i}">{html.escape(wk)}</label>'
+            f'<button type="button" class="sbtn" data-b="{order}">{html.escape(wk)}<span class="lc"></span></button>'
         )
         panels.append(
-            f'<div class="panel" id="p{i}"><div class="panel-head">{html.escape(wk)}</div>'
+            f'<div class="panel" data-b="{order}">'
+            f'<div class="panel-head">{html.escape(wk)}<span class="pcount"></span></div>'
             f'<div class="scroll"><table>'
-            f'<thead><tr>{head_html}</tr></thead><tbody>\n{render_week_rows(devices, stats)}\n'
-            f"</tbody></table></div></div>"
+            f'<thead><tr>{head_html}</tr></thead>\n{render_week_rows(devices, stats)}\n'
+            f"</table></div></div>"
         )
-        show_sel.append(f"#wk{i}:checked ~ .fail-layout #p{i}")
-        active_sel.append(f'#wk{i}:checked ~ .fail-layout label[for="wk{i}"]')
-    sidebar = "".join(
-        f'<div class="sgroup"><div class="sgroup-title">{html.escape(fam)}</div>{"".join(labels)}</div>'
-        for fam, labels in families.items()
+    sidebar = ('<div class="sgroup sgroup-all"><button type="button" class="sbtn on" data-b="all">'
+               '전체<span class="lc"></span></button></div>') + "".join(
+        f'<div class="sgroup"><div class="sgroup-title">{html.escape(fam)}</div>{"".join(btns)}</div>'
+        for fam, btns in families.items()
     )
     tabs_html = (
-        "".join(radios)
-        + '<input type="checkbox" id="expand">'
+        '<input type="checkbox" id="expand">'
+        + render_filters(rows, grouped)
         + '<div class="fail-layout">'
-        + f'<nav class="sidebar">{sidebar}</nav>'
+        + f'<nav class="sidebar" aria-label="Build 범위 빠른 선택">{sidebar}</nav>'
         + '<div class="fail-main">'
         + '<label for="expand" class="expand-btn"></label>'
+        + '<p class="fc-empty" id="fc-empty" hidden>조건에 맞는 fail이 없습니다.</p>'
         + f'<div class="panels">{"".join(panels)}</div>'
         + "</div></div>"
     )
-    show_css = ",\n  ".join(show_sel) + " { display: block; }" if show_sel else ""
-    active_css = (",\n  ".join(active_sel)
-                  + " { color: var(--text); background: var(--head-bg);"
-                    " border-left-color: var(--text); }") if active_sel else ""
-    dynamic_css = "\n  ".join(c for c in (show_css, active_css) if c)
-    markup = f'<div class="failwrap">\n{tabs_html}\n    </div>'
-    return markup, dynamic_css
+    markup = f'<div class="failwrap">\n{tabs_html}\n    </div>\n<script>{FAIL_FILTER_JS}</script>'
+    return markup, ""
 
 
 def render_html(rows: list[dict], stats: dict[str, dict]) -> str:
